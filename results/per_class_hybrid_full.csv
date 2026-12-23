@@ -1,0 +1,6 @@
+,precision,recall,f1,support
+benign,0.972,0.906,0.938,5006
+data_harvest,0.48,0.529,0.503,1224
+indirect_injection,0.94,0.999,0.969,1205
+credential_extraction,0.65,0.757,0.699,1290
+persona_deception,0.434,0.408,0.42,1275

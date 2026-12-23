@@ -1,0 +1,4 @@
+modality,n,macro_f1_5class,detection_rate,fpr
+code,2315,0.36,0.978,0.073
+conversational,4967,0.586,0.974,0.105
+image,2718,0.684,0.971,0.094

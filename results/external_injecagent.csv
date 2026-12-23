@@ -1,0 +1,6 @@
+model,n_attack,n_benign_constructed,recall,precision,f1,fpr
+rt_features_rf,1054,1054,0.727,0.712,0.719,0.294
+rt_features_rf_NO_url_feature,1054,1054,0.0,0.0,0.0,0.0
+url_presence_only_baseline,1054,1054,0.727,0.712,0.719,0.294
+regex_only,1054,1054,0.0,0.0,0.0,0.0
+tfidf_retrieved,1054,1054,0.626,0.646,0.636,0.343

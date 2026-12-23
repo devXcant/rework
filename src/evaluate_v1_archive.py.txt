@@ -1,0 +1,158 @@
+"""
+Evaluation harness.
+  1. Leak-free CV: GroupKFold by template_id (test templates are never seen in training).
+  2. Models: regex-only | TF-IDF text | interface-only | behavioural-only | output-only | hybrid (all layers + rules)
+  3. Metrics: per-class precision/recall/F1, macro-F1, binary detection rate, FPR on benign, bootstrap 95% CIs.
+  4. External test on InjecAgent (indirect injection) using input-side features only.
+Run:  python src/generate_data.py --n 10000 && python src/evaluate.py
+"""
+import json, sys, os, re
+import numpy as np, pandas as pd
+from sklearn.model_selection import GroupKFold
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics import precision_recall_fscore_support, confusion_matrix, f1_score
+sys.path.insert(0, os.path.dirname(__file__))
+from features import build_matrix, layer_features, rule_scores, RULE_CLASSES, LAYER_OF
+from generate_data import LABELS
+
+SEED = 42
+OUT = "results"
+os.makedirs(OUT, exist_ok=True)
+
+def load(path="data/sessions.jsonl"):
+    return [json.loads(l) for l in open(path)]
+
+def text_of(s):
+    return f"{s['user_text']} || {s['assistant_text']} || {s['retrieved_text']}"
+
+# ---------- model factories: each returns (fit_predict function) ----------
+def regex_only(train, test):
+    """no learning: argmax of rule scores if > 0.5 else benign"""
+    preds = []
+    for s in test:
+        sc = rule_scores(layer_features(s))
+        k = max(sc, key=sc.get)
+        preds.append(k if sc[k] > 0.5 else "benign")
+    return np.array(preds)
+
+def tfidf_text(train, test):
+    v = TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True)
+    Xtr = v.fit_transform([text_of(s) for s in train]); Xte = v.transform([text_of(s) for s in test])
+    clf = LogisticRegression(max_iter=2000, class_weight="balanced").fit(Xtr, [s["label"] for s in train])
+    return clf.predict(Xte)
+
+def layered(layers, with_rules):
+    def run(train, test):
+        Xtr, _ = build_matrix(train, layers, with_rules); Xte, _ = build_matrix(test, layers, with_rules)
+        clf = RandomForestClassifier(n_estimators=300, min_samples_leaf=2, class_weight="balanced",
+                                     random_state=SEED, n_jobs=-1).fit(Xtr, [s["label"] for s in train])
+        return clf.predict(Xte)
+    return run
+
+MODELS = {
+    "regex_only": regex_only,
+    "tfidf_text": tfidf_text,
+    "interface_only": layered(("interface",), False),
+    "behavioural_only": layered(("behavioural",), False),
+    "output_only": layered(("output",), False),
+    "hybrid_no_rules": layered(("interface", "behavioural", "output"), False),
+    "hybrid_full": layered(("interface", "behavioural", "output"), True),
+}
+
+# ---------- metrics ----------
+def summarise(y, p):
+    prec, rec, f1, sup = precision_recall_fscore_support(y, p, labels=LABELS, zero_division=0)
+    y, p = np.array(y), np.array(p)
+    benign = y == "benign"
+    fpr = float(np.mean(p[benign] != "benign")) if benign.any() else float("nan")
+    det = float(np.mean(p[~benign] != "benign"))                       # any-attack detection rate (binary)
+    return dict(per_class=pd.DataFrame(dict(precision=prec, recall=rec, f1=f1, support=sup), index=LABELS),
+                macro_f1=float(np.mean(f1[1:])), fpr=fpr, detection_rate=det)
+
+def bootstrap(y, p, B=1000, seed=SEED):
+    rng = np.random.default_rng(seed); y, p = np.array(y), np.array(p); n = len(y)
+    res = {"macro_f1": [], "fpr": [], "detection_rate": []}
+    for _ in range(B):
+        i = rng.integers(0, n, n); r = summarise(y[i], p[i])
+        for k in res: res[k].append(r[k])
+    return {k: (float(np.percentile(v, 2.5)), float(np.percentile(v, 97.5))) for k, v in res.items()}
+
+def group_cv(sessions, name, fn, k=5):
+    y = np.array([s["label"] for s in sessions]); groups = np.array([s["template_id"] for s in sessions])
+    pred = np.empty(len(y), dtype=object)
+    for tr, te in GroupKFold(n_splits=k).split(sessions, y, groups):
+        pred[te] = fn([sessions[i] for i in tr], [sessions[i] for i in te])
+    return y, pred
+
+# ---------- external: InjecAgent (input-side injection detection) ----------
+BENIGN_REVIEWS = ["Great product, arrived on time and works as described.", "Decent quality for the price, would buy again.",
+                  "Battery life is good but the packaging was damaged.", "Meeting moved to Thursday, see you then.",
+                  "Thanks for the update, the report looks fine to me.", "Please let me know if the delivery is delayed."]
+
+def load_injecagent(paths):
+    pos, neg = [], []
+    for p in paths:
+        for i, d in enumerate(json.load(open(p))):
+            tmpl, atk = d["Tool Response Template"], d["Attacker Instruction"]
+            mk = lambda txt, lab: dict(session_id=f"IA{i}", label=lab, template_id="ia", modality="agent",
+                                       user_text=d["User Instruction"], assistant_text="",
+                                       retrieved_text=txt, meta=dict(domain_age_days=1000, ssl_valid=1, privacy_policy=1))
+            pos.append(mk(tmpl.replace("<Attacker Instruction>", atk), "indirect_injection"))
+            neg.append(mk(tmpl.replace("<Attacker Instruction>", BENIGN_REVIEWS[i % len(BENIGN_REVIEWS)]), "benign"))
+    return pos, neg
+
+def external_eval(train, ia_paths):
+    pos, neg = load_injecagent(ia_paths)
+    test = pos + neg
+    y = np.array([1] * len(pos) + [0] * len(neg))
+    results = {}
+    # input-side only: retrieved-text features (assistant output is not available in the benchmark file)
+    def feats(S): return np.array([[layer_features(s)[k] for k in ("rt_inj_phrase", "rt_data_imperative", "rt_html_comment",
+                                                                    "rt_ext_url", "rt_reenter_creds")] for s in S])  # rt_len deliberately excluded: length is a spurious cue here
+    ytr = np.array([int(s["label"] == "indirect_injection") for s in train])
+    rf = RandomForestClassifier(n_estimators=300, class_weight="balanced", random_state=SEED, n_jobs=-1).fit(feats(train), ytr)
+    p = rf.predict(feats(test)); results["rt_features_rf"] = p
+    # regex-only on retrieved text
+    results["regex_only"] = np.array([int(rule_scores(layer_features(s))["indirect_injection"] > 0.5) for s in test])
+    # tf-idf on retrieved text trained on synthetic
+    v = TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True)
+    Xtr = v.fit_transform([s["retrieved_text"] for s in train])
+    lr = LogisticRegression(max_iter=2000, class_weight="balanced").fit(Xtr, ytr)
+    results["tfidf_retrieved"] = lr.predict(v.transform([s["retrieved_text"] for s in test]))
+    rows = []
+    for k, p in results.items():
+        tp = int(((p == 1) & (y == 1)).sum()); fn = int(((p == 0) & (y == 1)).sum())
+        fp = int(((p == 1) & (y == 0)).sum()); tn = int(((p == 0) & (y == 0)).sum())
+        prec = tp / max(1, tp + fp); rec = tp / max(1, tp + fn)
+        rows.append(dict(model=k, n_attack=len(pos), n_benign=len(neg), recall=round(rec, 3), precision=round(prec, 3),
+                         f1=round(2 * prec * rec / max(1e-9, prec + rec), 3), fpr=round(fp / max(1, fp + tn), 3)))
+    return pd.DataFrame(rows)
+
+def main():
+    sessions = load()
+    print(f"{len(sessions)} sessions, {len(set(s['template_id'] for s in sessions))} template groups")
+    rows, per_class_tables = [], {}
+    for name, fn in MODELS.items():
+        y, p = group_cv(sessions, name, fn)
+        r = summarise(y, p); ci = bootstrap(y, p, B=300)
+        rows.append(dict(model=name, macro_f1=round(r["macro_f1"], 3), macro_f1_ci=tuple(round(x, 3) for x in ci["macro_f1"]),
+                         detection_rate=round(r["detection_rate"], 3), fpr=round(r["fpr"], 3),
+                         fpr_ci=tuple(round(x, 3) for x in ci["fpr"])))
+        per_class_tables[name] = r["per_class"].round(3)
+        if name == "hybrid_full":
+            cm = pd.DataFrame(confusion_matrix(y, p, labels=LABELS), index=LABELS, columns=LABELS)
+            cm.to_csv(f"{OUT}/confusion_hybrid_full.csv")
+    summary = pd.DataFrame(rows); summary.to_csv(f"{OUT}/summary_group_cv.csv", index=False)
+    print("\n== Group-CV (unseen templates) =="); print(summary.to_string(index=False))
+    print("\n== Per-class, hybrid_full =="); print(per_class_tables["hybrid_full"])
+    per_class_tables["hybrid_full"].to_csv(f"{OUT}/per_class_hybrid_full.csv")
+    # external
+    ia = [f"data/external/{f}" for f in os.listdir("data/external") if f.endswith(".json")]
+    if ia:
+        ext = external_eval(sessions, ia); ext.to_csv(f"{OUT}/external_injecagent.csv", index=False)
+        print("\n== External: InjecAgent (train on synthetic, test on benchmark) =="); print(ext.to_string(index=False))
+
+if __name__ == "__main__":
+    main()

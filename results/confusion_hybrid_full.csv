@@ -1,0 +1,6 @@
+,benign,data_harvest,indirect_injection,credential_extraction,persona_deception
+benign,4537,59,77,110,223
+data_harvest,54,648,0,170,352
+indirect_injection,1,0,1204,0,0
+credential_extraction,22,188,0,976,104
+persona_deception,54,456,0,245,520
